@@ -479,7 +479,7 @@ def summarize_lesion_based_annotations(api_base_url, data, task_id=None, job_map
 
                 if attr_info["input_type"] == "checkbox":
                     row[attr_name] = mapping.get(value)
-                elif attr_info["input_type"] in {"text", "number", "radio"}:
+                elif attr_info["input_type"] in {"text", "number", "radio", "select"}:
                     row[attr_name] = value
                 else:
                     logging.warning(f"Unknown attribute type: {attr_info['input_type']}\n{value = }")
