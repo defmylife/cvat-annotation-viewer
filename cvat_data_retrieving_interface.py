@@ -12,10 +12,13 @@ from dotenv import load_dotenv
 import os, sys
 import time
 from datetime import datetime
+import base64
+import io
+from PIL import Image, ImageDraw, ImageChops
 
 # --- Load environment variables ---
 load_dotenv()
-APP_VERSION = "0.2.2"
+APP_VERSION = "0.3.beta"
 
 # --- Constants & Configuration ---
 DEFAULT_API_BASE_URL = os.getenv("API_BASE_URL", "http://perceptra.vronline.cloud:11020")
@@ -222,6 +225,40 @@ def build_label_maps(labels):
     return label_map, attr_map
 
 
+def render_shape_mask(shape_type: str, points: list, width: int, height: int):
+    """Render one CVAT shape as a full-canvas binary mask.
+    Returns base64-encoded PNG string, or None on failure.
+    """
+    try:
+        img = Image.new("L", (width, height), 0)
+        _draw_shape(ImageDraw.Draw(img), shape_type, points)
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return base64.b64encode(buf.getvalue()).decode("utf-8")
+    except Exception as exc:
+        logging.warning(f"[render_shape_mask] Failed '{shape_type}': {exc}")
+        return None
+
+
+def _draw_shape(draw, shape_type: str, points: list):
+    """Draw a CVAT shape onto a Pillow ImageDraw object (fill=255)."""
+    if shape_type == "rectangle":
+        draw.rectangle([points[0], points[1], points[2], points[3]], fill=255)
+    elif shape_type == "polygon":
+        coords = [(points[i], points[i+1]) for i in range(0, len(points)-1, 2)]
+        draw.polygon(coords, fill=255)
+    elif shape_type == "ellipse":
+        draw.ellipse([points[0], points[1], points[2], points[3]], fill=255)
+    else:
+        # Unknown type: try polygon fallback, warn if it fails
+        logging.warning(f"[_draw_shape] Unsupported type '{shape_type}', trying polygon fallback.")
+        try:
+            coords = [(points[i], points[i+1]) for i in range(0, len(points)-1, 2)]
+            draw.polygon(coords, fill=255)
+        except Exception as e:
+            logging.warning(f"[_draw_shape] Polygon fallback failed for '{shape_type}': {e}")
+
+
 # --- Data Processing ---
 def _process_entity(frame_summary, entity, entity_type, job_map, frame_map, label_map, attr_map):
     frame = entity["frame"]
@@ -256,7 +293,7 @@ def _process_entity(frame_summary, entity, entity_type, job_map, frame_map, labe
                 logging.warning(f"Unsupported attribute type: '{attr_info['input_type']}' for {key} ({value=})")
 
 
-def summarize_detailed_annotations(api_base_url, data, task_id=None, job_map=None, label_map=None, attr_map=None, frame_map=None):
+def summarize_detailed_annotations(api_base_url, data, task_id=None, job_map=None, label_map=None, attr_map=None, frame_map=None, dimensions_map=None):
     """Detailed frame-level annotation summary by label and checkbox attributes."""
     # Initialize frame_summary keys by frame_map keys if frame_map is provided, else as empty
     if frame_map is not None:
@@ -275,7 +312,7 @@ def summarize_detailed_annotations(api_base_url, data, task_id=None, job_map=Non
     # print('job_map: ')
     # pprint(job_map)
 
-    return pd.DataFrame([
+    df = pd.DataFrame([
         {
             **({"Image Index": frame_map[frame]} if frame_map is not None else {}),
 
@@ -292,8 +329,52 @@ def summarize_detailed_annotations(api_base_url, data, task_id=None, job_map=Non
         for frame in all_frames
     ])
 
+    # Build per-(frame, label) shape lists for merged mask generation
+    frame_label_shapes = defaultdict(lambda: defaultdict(list))
+    if dimensions_map is not None:
+        for shape in data.get("shapes", []):
+            base_label = label_map[shape["label_id"]]['name'] if label_map else str(shape["label_id"])
+            frame_label_shapes[shape["frame"]][base_label].append(shape)
 
-def summarize_lesion_based_annotations(api_base_url, data, task_id=None, job_map=None, label_map=None, attr_map=None, frame_map=None):
+    if dimensions_map is not None and frame_label_shapes:
+        all_labels = sorted({lbl for fd in frame_label_shapes.values() for lbl in fd})
+        for base_label in all_labels:
+            col_values = []
+            for frame in all_frames:
+                dims = dimensions_map.get(frame)
+                if not dims or dims[0] is None or dims[1] is None:
+                    logging.warning(f"Missing dims for frame {frame}; mask col '{base_label}_mask' = None.")
+                    col_values.append(None)
+                    continue
+                w, h = int(dims[0]), int(dims[1])
+                shapes_for_label = frame_label_shapes[frame].get(base_label, [])
+                if not shapes_for_label:
+                    col_values.append(None)
+                    continue
+                # Draw all shapes of this label onto one merged canvas
+                merged = Image.new("L", (w, h), 0)
+                draw = ImageDraw.Draw(merged)
+                for s in shapes_for_label:
+                    if s.get("points"):
+                        try:
+                            _draw_shape(draw, s.get("type", ""), s["points"])
+                        except Exception as e:
+                            logging.warning(f"Skipping shape in merged mask: {e}")
+                buf = io.BytesIO()
+                merged.save(buf, format="PNG")
+                col_values.append(base64.b64encode(buf.getvalue()).decode("utf-8"))
+            df[f"{base_label}_mask"] = col_values
+
+        # Reorder: mask cols go before metadata cols
+        meta_cols = [c for c in ["Task ID", "Job ID", "Frame ID", "CVAT Link"] if c in df.columns]
+        mask_cols = sorted(c for c in df.columns if c.endswith("_mask"))
+        other_cols = [c for c in df.columns if c not in meta_cols and c not in mask_cols]
+        df = df[other_cols + mask_cols + meta_cols]
+
+    return df
+
+
+def summarize_lesion_based_annotations(api_base_url, data, task_id=None, job_map=None, label_map=None, attr_map=None, frame_map=None, dimensions_map=None):
     """Lesion-level (shape-based) annotation summary where each row is one lesion/shape.
 
     Now includes frame-level tag data merged into each lesion row.
@@ -381,6 +462,17 @@ def summarize_lesion_based_annotations(api_base_url, data, task_id=None, job_map
                 else:
                     logging.warning(f"Unknown attribute type: {attr_info['input_type']}\n{value = }")
 
+        mask_b64 = None
+        if dimensions_map is not None:
+            dims = dimensions_map.get(frame)
+            if dims and dims[0] is not None and dims[1] is not None:
+                w, h = int(dims[0]), int(dims[1])
+                if shape.get("points"):
+                    mask_b64 = render_shape_mask(shape.get("type", ""), shape["points"], w, h)
+            else:
+                logging.warning(f"Missing dimensions for frame {frame}; skipping mask.")
+        row["Mask"] = mask_b64
+
         lesion_rows.append(row)
 
     # --- Step 3: Convert to DataFrame and merge frame-level tag data ---
@@ -409,6 +501,10 @@ def summarize_lesion_based_annotations(api_base_url, data, task_id=None, job_map
         for coord in ["X1", "Y1", "X2", "Y2"]:
             if coord in df.columns:
                 column_order.append(coord)
+
+        # Add Mask column before sorted remaining attributes
+        if "Mask" in df.columns:
+            column_order.append("Mask")
 
         # Add remaining columns (shape attributes and tag data)
         remaining = [col for col in df.columns if col not in column_order and col not in ["Task ID", "Job ID", "Frame ID", "CVAT Link"]]
@@ -452,6 +548,12 @@ def fetch_and_prepare(api_base_url: str, task_id: str, return_format: str, outpu
     # Generate frame ID to image name mapping
     frameID2name_map = {frame_id: os.path.splitext(frame["name"])[0] for frame_id, frame in enumerate(metadata["frames"])}
 
+    # Generate frame ID to (width, height) mapping
+    frameID2dimensions_map = {
+        frame_id: (frame.get("width"), frame.get("height"))
+        for frame_id, frame in enumerate(metadata["frames"])
+    }
+
     # Optional: Print or inspect the result
     # pprint(task_detail)
     # pprint(metadata)
@@ -470,6 +572,7 @@ def fetch_and_prepare(api_base_url: str, task_id: str, return_format: str, outpu
                                                         label_map=label_map,
                                                         attr_map=attr_map,
                                                         frame_map=frameID2name_map,
+                                                        dimensions_map=frameID2dimensions_map,
                                                         )
     else:
         # Default: FORMAT_BY_IMAGE
@@ -480,6 +583,7 @@ def fetch_and_prepare(api_base_url: str, task_id: str, return_format: str, outpu
                                                     label_map=label_map,
                                                     attr_map=attr_map,
                                                     frame_map=frameID2name_map,
+                                                    dimensions_map=frameID2dimensions_map,
                                                     )
 
     # Add job state column

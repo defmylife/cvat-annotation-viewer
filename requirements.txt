@@ -2,3 +2,4 @@ gradio
 pandas
 python-dotenv
 requests
+Pillow
