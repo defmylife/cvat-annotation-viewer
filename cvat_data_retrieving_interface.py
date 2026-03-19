@@ -22,7 +22,22 @@ APP_VERSION = "0.3.beta"
 
 # --- Constants & Configuration ---
 DEFAULT_API_BASE_URL = os.getenv("API_BASE_URL", "http://perceptra.vronline.cloud:11020")
-AUTH = HTTPBasicAuth(os.getenv("API_USERNAME"), os.getenv("API_PASSWORD"))
+AUTH = HTTPBasicAuth(os.getenv("CVAT_API_USERNAME"), os.getenv("CVAT_API_PASSWORD"))
+
+CVAT_URLS = [
+    "http://perceptra.vronline.cloud:11020",
+    "http://falcon.perceptra.tech:8080",
+    # add more URLs here
+]
+
+
+def ping_cvat_url(url: str, timeout: int = 5) -> bool:
+    """Try GET /api/v1/server/about to check if CVAT is reachable."""
+    try:
+        r = requests.get(f"{url.rstrip('/')}/api/v1/server/about", auth=AUTH, timeout=timeout)
+        return r.status_code < 500
+    except Exception:
+        return False
 
 # Return format options
 FORMAT_BY_IMAGE = "by Image Index"
@@ -336,8 +351,13 @@ def summarize_detailed_annotations(api_base_url, data, task_id=None, job_map=Non
             base_label = label_map[shape["label_id"]]['name'] if label_map else str(shape["label_id"])
             frame_label_shapes[shape["frame"]][base_label].append(shape)
 
+    logging.info(f"[mask-image] dimensions_map entries: {len(dimensions_map) if dimensions_map else 0}, "
+                 f"frame_label_shapes populated: {bool(frame_label_shapes)}, "
+                 f"shape count: {sum(len(shapes) for fd in frame_label_shapes.values() for shapes in fd.values())}")
+
     if dimensions_map is not None and frame_label_shapes:
         all_labels = sorted({lbl for fd in frame_label_shapes.values() for lbl in fd})
+        logging.info(f"[mask-image] Generating masks for labels: {all_labels}")
         for base_label in all_labels:
             col_values = []
             for frame in all_frames:
@@ -364,6 +384,8 @@ def summarize_detailed_annotations(api_base_url, data, task_id=None, job_map=Non
                 merged.save(buf, format="PNG")
                 col_values.append(base64.b64encode(buf.getvalue()).decode("utf-8"))
             df[f"{base_label}_mask"] = col_values
+            non_null = sum(1 for v in col_values if v is not None)
+            logging.info(f"[mask-image] '{base_label}_mask' done — {non_null}/{len(col_values)} non-null")
 
         # Reorder: mask cols go before metadata cols
         meta_cols = [c for c in ["Task ID", "Job ID", "Frame ID", "CVAT Link"] if c in df.columns]
@@ -553,6 +575,7 @@ def fetch_and_prepare(api_base_url: str, task_id: str, return_format: str, outpu
         frame_id: (frame.get("width"), frame.get("height"))
         for frame_id, frame in enumerate(metadata["frames"])
     }
+    logging.info(f"[dimensions_map] Sample (first 3): { {k: frameID2dimensions_map[k] for k in list(frameID2dimensions_map)[:3]} }")
 
     # Optional: Print or inspect the result
     # pprint(task_detail)
@@ -646,15 +669,19 @@ def fetch_and_prepare(api_base_url: str, task_id: str, return_format: str, outpu
 
 
 # --- Gradio UI ---
-def create_gradio_interface():
+def create_gradio_interface(cvat_url_choices=None, default_url=None):
+    if cvat_url_choices is None:
+        cvat_url_choices = [(DEFAULT_API_BASE_URL, DEFAULT_API_BASE_URL)]
+    if default_url is None:
+        default_url = DEFAULT_API_BASE_URL
     with gr.Blocks(title="CVAT Annotation Fetcher") as demo:
         gr.Markdown("# 🧠 CVAT Annotation Viewer")
         gr.Markdown(f"`v{APP_VERSION}`")
-        api_base_url = gr.Textbox(
-            label="API Base URL",
-            value=DEFAULT_API_BASE_URL,
-            placeholder="http://falcon.perceptra.tech:8080",
-            info="CVAT API base URL (e.g., http://perceptra.vronline.cloud:11020, http://falcon.perceptra.tech:8080)",
+        api_base_url = gr.Dropdown(
+            label="CVAT Instance",
+            choices=cvat_url_choices,
+            value=default_url,
+            allow_custom_value=True,
         )
         gr.Markdown("Enter your CVAT **Task ID** to fetch and explore annotations:")
 
@@ -735,5 +762,20 @@ def create_gradio_interface():
 
 # --- Entry Point ---
 if __name__ == "__main__":
-    demo = create_gradio_interface()
+    urls_to_ping = CVAT_URLS if CVAT_URLS else [DEFAULT_API_BASE_URL]
+    cvat_url_choices = []
+    default_url = None
+    for url in urls_to_ping:
+        ok = ping_cvat_url(url)
+        status = "OK" if ok else "UNREACHABLE"
+        logging.info(f"[PING] {url} → {status}")
+        # label = f"{url} {'✓' if ok else '✗'}"
+        label = f"{url} {'' if ok else '- ✗Disconnected'}"
+        cvat_url_choices.append((label, url))
+        if ok and default_url is None:
+            default_url = url
+    if default_url is None:
+        default_url = urls_to_ping[0]
+
+    demo = create_gradio_interface(cvat_url_choices=cvat_url_choices, default_url=default_url)
     demo.launch(server_name="0.0.0.0", server_port=7860)
