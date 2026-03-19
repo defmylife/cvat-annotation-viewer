@@ -688,8 +688,6 @@ def create_gradio_interface():
         annotations_table = gr.Dataframe(
             label="Annotations (DataFrame)",
             wrap=True,
-            show_fullscreen_button=False,
-            show_copy_button=True,
             show_search='filter',
             show_row_numbers=False,
             scale=5,
